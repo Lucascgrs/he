@@ -1,0 +1,151 @@
+import unicodedata
+import pandas as pd
+import numpy as np
+from typing import Union, List
+
+
+pd.set_option('future.no_silent_downcasting', True)
+
+# Tested in this order, the first format that works wins.
+# Note: '%d-%m-%Y' is tested before '%m-%d-%Y', so an ambiguous date like 03-04-2024 is read as 3 April.
+DATE_FORMATS = ['%Y-%m-%d', '%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M:%S.%f', '%d%b%Y', '%d%b%Y:%H:%M:%S',
+                '%d-%m-%Y', '%d/%m/%Y', '%m-%d-%Y', '%m/%d/%Y', '%Y/%m/%d']
+
+MAPPING_CLEANUP = {
+    # Nordics
+    'Ø': 'O', 'ø': 'o', 'Å': 'A', 'å': 'a', 'Æ': 'AE', 'æ': 'ae', 'ß': 'ss',
+    'Þ': 'TH', 'þ': 'th', 'Ð': 'D', 'ð': 'd',
+    # A
+    'À': 'A', 'à': 'a', 'Â': 'A', 'â': 'a', 'Ã': 'A', 'ã': 'a', 'Ä': 'A', 'ä': 'a', 'Á': 'A', 'á': 'a',
+    # E
+    'É': 'E', 'é': 'e', 'È': 'E', 'è': 'e', 'Ê': 'E', 'ê': 'e', 'Ë': 'E', 'ë': 'e',
+    # I
+    'Î': 'I', 'î': 'i', 'Ï': 'I', 'ï': 'i', 'Í': 'I', 'í': 'i',
+    # O
+    'Ô': 'O', 'ô': 'o', 'Õ': 'O', 'õ': 'o', 'Ö': 'O', 'ö': 'o', 'Ó': 'O', 'ó': 'o',
+    # U
+    'Û': 'U', 'û': 'u', 'Ü': 'U', 'ü': 'u', 'Ú': 'U', 'ú': 'u',
+    # C, G, N
+    'Ç': 'C', 'ç': 'c', 'Ĝ': 'G', 'ĝ': 'g', 'Ğ': 'G', 'ğ': 'g', 'Ñ': 'N', 'ñ': 'n',
+    # Replacement character produced by a wrong decoding
+    '�': '?',
+}
+
+
+def clean_column_names(df, uppercase=False, lowercase=False, remove_accents=False, replacement_list=None):
+    """
+    Format the column names of a DataFrame.
+
+    Input:
+        uppercase / lowercase: change the case (lowercase wins)
+        remove_accents: 'Försäkring' -> 'Forsakring'
+        replacement_list: if given with the right length, replaces all the names
+    Output:
+        DataFrame with renamed columns
+    """
+    if replacement_list and len(replacement_list) == len(df.columns):
+        df.columns = replacement_list
+        return df
+
+    new_cols = []
+    for col in df.columns:
+        col_name = str(col)
+        if remove_accents:
+            col_name = unicodedata.normalize('NFKD', col_name).encode('ascii', 'ignore').decode('utf-8')
+        if uppercase:
+            col_name = col_name.upper()
+        if lowercase:
+            col_name = col_name.lower()
+        new_cols.append(col_name)
+
+    df.columns = new_cols
+    return df
+
+
+def clean_text(df, columns):
+    """
+    Generic text cleaning (SAS: %CLEANTEXT): strip spaces, remove a trailing '.0', 'nan' -> missing.
+
+    Input:  df, list of columns
+    Output: df with the columns as text (missing = NaN)
+    Example: ' 123.0 ' -> '123', 'nan' -> NaN
+    """
+    for col in columns:
+        values = df[col].astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
+        df[col] = values.mask(values.isin(['nan', 'None', '<NA>', '']), np.nan)
+    return df
+
+
+def clean_numeric(df, columns):
+    """
+    Convert columns to float (SAS: %TXTNUM). Values that cannot be read become NaN.
+    """
+    for col in columns:
+        df[col] = pd.to_numeric(df[col], errors='coerce')
+    return df
+
+
+def clean_dates(df, columns, suffix='_S'):
+    """
+    Convert text columns to dates by testing DATE_FORMATS in order (SAS: %DATEDATE).
+    The time part is removed (SAS date, not datetime).
+
+    Input:
+        columns: text columns to convert
+        suffix: '_S' creates <col>_S next to the raw column (SAS convention PolicyStartDate -> PolicyStartDate_s),
+                '' converts the column in place
+    Output:
+        df with datetime64 columns
+
+    Example:
+        POLICYSTARTDATE = '2024-01-15 00:00:00' -> POLICYSTARTDATE_S = 2024-01-15
+    """
+    for col in columns:
+        # Parse each distinct value once, then map back to the column
+        unique_values = pd.Series(df[col].unique()).astype(str).str.strip()
+        resolved = pd.Series(pd.NaT, index=unique_values.index, dtype='datetime64[ns]')
+        for fmt in DATE_FORMATS:
+            missing = resolved.isna()
+            if not missing.any():
+                break
+            resolved[missing] = pd.to_datetime(unique_values[missing], format=fmt, errors='coerce')
+
+        mapping = dict(zip(unique_values, resolved.dt.normalize()))
+        df[col + suffix] = df[col].astype(str).str.strip().map(mapping).astype('datetime64[ns]')
+
+    return df
+
+
+def clean_boolean(df, columns):
+    """Convert columns to nullable booleans ('Yes'/'No', 'True'/'False', 1/0...)."""
+    for col in columns:
+        df[col] = df[col].map({
+            'True': True, 'False': False, '1': True, '0': False, 1: True, 0: False, 1.0: True, 0.0: False,
+            'Oui': True, 'Non': False, 'Yes': True, 'No': False, 'yes': True, 'no': False
+        }).astype('boolean')
+    return df
+
+
+def dates_to_display(df, columns: Union[str, List[str]], output_format: str = '%Y/%m/%d'):
+    """Convert date columns to text with the given format (display / export)."""
+    cols_to_process = [columns] if isinstance(columns, str) else columns
+
+    for col in cols_to_process:
+        if col not in df.columns:
+            print(f"Warning: Column '{col}' not found in DataFrame. Skipping.")
+            continue
+        if not pd.api.types.is_datetime64_any_dtype(df[col]):
+            df[col] = pd.to_datetime(df[col], errors='coerce')
+        df[col] = df[col].dt.strftime(output_format)
+
+    return df
+
+
+def clean_special_characters(df):
+    """
+    Replace accented values with MAPPING_CLEANUP (Bronze only).
+
+    Note: DataFrame.replace works on whole cell values, so only cells equal to a single
+    character (e.g. 'Ø') are replaced; 'Gällande' is left untouched.
+    """
+    return df.replace(MAPPING_CLEANUP)
